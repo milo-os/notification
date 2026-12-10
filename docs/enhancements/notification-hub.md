@@ -11,6 +11,7 @@ latest-milestone: "v0"
 - [Motivation](#motivation)
   - [Goals](#goals)
   - [Non-Goals](#non-goals)
+- [Relationship to the Existing Notification API](#relationship-to-the-existing-notification-api)
 - [Proposal](#proposal)
   - [How It Works](#how-it-works)
   - [Why not NATS, Vector, or a gateway](#why-not-nats-vector-or-a-gateway)
@@ -20,6 +21,7 @@ latest-milestone: "v0"
   - [Risks and Mitigations](#risks-and-mitigations)
 - [Design Details](#design-details)
   - [Resource Overview](#resource-overview)
+  - [Tenancy and Parent Contexts](#tenancy-and-parent-contexts)
   - [NotificationContact Resource](#notificationcontact-resource)
   - [Notification Resource](#notification-resource)
   - [NotificationTemplate Resource](#notificationtemplate-resource)
@@ -29,9 +31,10 @@ latest-milestone: "v0"
   - [NotificationDelivery Resource](#notificationdelivery-resource)
   - [Provider Controller Pattern](#provider-controller-pattern)
   - [Notification SDK](#notification-sdk)
-  - [Login Events and the Activity System](#login-events-and-the-activity-system)
+  - [Suspicious Login Notifications](#suspicious-login-notifications)
   - [Portal Integration](#portal-integration)
-  - [RBAC Boundaries](#rbac-boundaries)
+  - [IAM and Access Control](#iam-and-access-control)
+  - [Retention and Audit](#retention-and-audit)
   - [Observability](#observability)
 - [Future Work](#future-work)
 - [Implementation History](#implementation-history)
@@ -46,12 +49,12 @@ latest-milestone: "v0"
 
 The Notification Hub is a platform-owned routing layer that decouples platform
 services from delivery channels, providers, and user preferences. Any service —
-compute, billing, IAM — fires a `Notification` resource naming a target (user,
-project, or organization), a category (e.g. `billing`, `security`), and a
-template. The hub resolves the right contact by walking the resource hierarchy,
-applies per-category channel preferences, and fans out to the appropriate
-channel-specific CRDs. Provider controllers — standalone repos that watch those
-CRDs — call external backends such as Resend or Twilio. Services never own
+fraud, billing, compute — fires a `Notification` resource naming a target, a
+category (e.g. `billing`, `security`), and a template. The hub resolves the
+right contact, applies per-category channel preferences, and creates one
+`NotificationDelivery` per enabled channel. Provider controllers — standalone
+repos that watch `NotificationDelivery` — call external backends such as Resend
+or Twilio. Services never own
 provider credentials, retry logic, templating, or delivery tracking.
 
 Contact resolution follows the [GCP Essential Contacts][gcp-essential-contacts]
@@ -59,27 +62,29 @@ model: a `NotificationContact` can be set at the organization, project, or user
 level. When a notification targets a project, the hub walks up — project contact
 → organization contact → platform default — with override semantics at each
 level. This is how billing, quota, and incident notifications reach the right
-team even when they are not tied to a specific logged-in user.
+team even when they are not tied to a specific logged-in user. **v0 supports
+user targets only**; project and organization contacts are v1 (see
+[Notes / Constraints / Caveats](#notes--constraints--caveats)).
 
-All notification resources — `Notification`, `NotificationContact`,
-`NotificationTemplate`, and channel CRDs — are **cluster-scoped**. This is a
-deliberate durability decision: notification records are audit-relevant and must
-survive the deletion of the project or organization they relate to. If these
-resources were namespace-scoped and co-located with their subjects, deleting a
-project or organization would cascade-delete the entire notification history for
-that subject. Cluster scope ensures records are retained independently of subject
-lifecycle.
+All five notification resources are **cluster-scoped**, so deleting a project
+or organization does not cascade-delete the notifications sent about it. Cluster
+scope is not the retention mechanism: notification objects expire after a TTL,
+and the durable audit record lives in the activity system (see
+[Retention and Audit](#retention-and-audit)). How tenant requests are limited to
+their own objects is covered in
+[Tenancy and Parent Contexts](#tenancy-and-parent-contexts).
 
-v0 ships email delivery only, using the existing Resend provider
-controllers migrated to watch `NotificationDelivery`. The concrete first use
-case is suspicious login notifications. SMS, push, in-app inbox, and additional channel
+v0 ships email delivery only, using `resend-provider` extended to watch
+`NotificationDelivery`. The concrete first use case is suspicious login
+notifications sent by the fraud service. SMS, push, in-app inbox, and additional channel
 types are future work.
 
 ## Motivation
 
 The platform already delivers email through a pluggable provider controller
-pattern — Resend and Loops provider controllers backed by existing email CRDs.
-However, this capability is not surfaced to other services through a shared,
+pattern: `resend-provider` reconciles the existing `Email` CRD and calls the
+Resend API. (`loops-provider` reconciles `Contact` and `ContactGroup` only and
+does not send email.) However, this capability is not surfaced to other services through a shared,
 opinionated interface. Each service that needs to notify a user must
 understand which CRDs to create, which provider is configured, and how to
 resolve who to notify for a given project or organization. None of that should
@@ -95,12 +100,15 @@ hard-code user IDs, skip notifications entirely, or build bespoke resolution
 logic that diverges over time.
 
 The immediate trigger for this enhancement is a concrete, well-scoped use case:
-notifying users when a suspicious login is detected. Suspicious login
-notifications are user-scoped, are in the `security` category (non-suppressible),
-and require no hierarchy resolution — making them the right starting point for
-validating the end-to-end architecture before tackling more complex org/project
-targeting. Login event ingestion into the activity system is a prerequisite for
-this and is tracked separately (see [Login Events and the Activity System](#login-events-and-the-activity-system)).
+notifying users when a suspicious login is detected. Suspicious login detection
+belongs to the fraud service: its provisional design
+(`fraud/docs/enhancements/fraudulent-login.md`) has fraud evaluate the login and
+create a high-priority `Email` directly. This enhancement moves that send to a
+`Notification` in the `security` category (see
+[Suspicious Login Notifications](#suspicious-login-notifications)). These
+notifications are user-scoped and need no hierarchy resolution, which makes
+them the right starting point for validating the end-to-end architecture before
+tackling org/project targeting.
 
 ### Goals
 
@@ -109,10 +117,11 @@ this and is tracked separately (see [Login Events and the Activity System](#logi
 - Model contacts at the organization, project, and user level with
   hierarchy-aware resolution following the [GCP Essential Contacts][gcp-essential-contacts]
   pattern, so that billing, quota, and incident notifications reach the right
-  team without being tied to a specific user.
+  team without being tied to a specific user. v0 ships the user level; project
+  and organization contacts are v1.
 - Enforce per-category channel preferences: each contact can configure which
-  channels are active for each notification category. The `security` category is
-  always delivered regardless of preference.
+  channels are active for each notification category. A contact cannot opt out
+  of the `security` category entirely, but chooses which channels it uses.
 - Suppress delivery to opted-out channels and record the
   suppression in `Notification` status, so the record is durable even when
   delivery does not occur.
@@ -124,6 +133,9 @@ this and is tracked separately (see [Login Events and the Activity System](#logi
 
 ### Non-Goals
 
+- **Project and organization contacts in v0.** v0 does not solve the project
+  and organization case; see
+  [One Contact Per Subject](#one-notificationcontact-per-subject-in-v0).
 - **SMS, push (iOS/Android), and in-app inbox delivery in v0.** The architecture
   is designed to support these channels; they are explicitly deferred to v1+.
 - **Real-time in-app delivery via WebSocket or SSE.** The in-app channel will
@@ -132,20 +144,45 @@ this and is tracked separately (see [Login Events and the Activity System](#logi
   transactional notifications. Broadcast campaigns are a different product concern.
 - **Admin-managed custom notification categories.** The category set is a fixed
   platform enum in v0. Self-serve category management is deferred.
-- **Detecting suspicious logins.** Anomaly detection is out of scope for this
-  enhancement. The hub assumes the caller has already determined a login is
-  suspicious. Detection logic and event ingestion into the activity system are
-  tracked as a sub-issue.
+- **Detecting suspicious logins.** Detection is owned by the fraud service. The
+  hub assumes the caller has already determined a login is suspicious.
 - **Notification analytics or delivery reporting beyond status conditions.**
   Aggregate delivery dashboards are not part of this enhancement.
 
+## Relationship to the Existing Notification API
+
+`notification.miloapis.com/v1alpha1` already exists in milo
+(`pkg/apis/notification/v1alpha1`) with `Contact`, `Email`, `EmailTemplate`,
+`EmailBroadcast`, and the `ContactGroup*` types. milo creates a `Contact` for
+every user (`internal/controllers/iam/usercontact_controller.go`), and
+`resend-provider` reconciles `Email`. Today milo IAM, billing, crm, and fraud
+create `Email` directly.
+
+This proposal adds `Notification` as the send path for platform services.
+`resend-provider` would gain a `NotificationDelivery` reconciler alongside its
+`Email` reconciler, and `NotificationTemplate` keeps parity with `EmailTemplate`
+(HTML body, plain-text body, typed variables).
+
+The following are not decided yet and must be settled before this enhancement
+moves to `implementable`:
+
+1. **`NotificationContact` vs `Contact`.** Whether contacts and preferences
+   should be a new type, as written here, or added to the existing `Contact`
+   (as [milo#688][issue-688] proposed with phone and preferences). If a second
+   type is kept, the doc must say why.
+2. **What happens to `Email` and `EmailTemplate`,** and the migration path for
+   the services that create `Email` today (milo IAM, billing, crm, fraud).
+3. **Which repo owns the `notification.miloapis.com` API group** once its types
+   live in both milo and this repo.
+
 ## Proposal
 
-The hub introduces three new core resources in the `notification.miloapis.com`
+The hub introduces five new resources in the `notification.miloapis.com`
 API group:
 
 **`NotificationContact`** is cluster-scoped and represents a contact point at a
-specific level of the resource hierarchy — user, project, or organization. It
+specific level of the resource hierarchy — user, project, or organization (v0:
+user only). It
 carries channel addresses (email, phone, push device tokens) and per-category
 channel preferences. A mandatory `spec.subjectRef` field associates the contact
 with the resource it belongs to: a `User`, a `Project`, or an `Organization`.
@@ -153,22 +190,24 @@ All three subject types are cluster-scoped resources, so `NotificationContact`
 is cluster-scoped to match.
 
 **`Notification`** is the send request. A service creates a `Notification` CR
-specifying a target (`UserRef`, `ProjectRef`, or `OrgRef`), a category, and a
-`NotificationTemplate` reference with template variables. The hub controller
-resolves the contact, enforces preferences, and creates one
-`NotificationDelivery` per enabled channel. Services never interact with
-channel-specific resources directly.
+specifying a target (v0: `UserRef`), a category, a priority, a required
+`dedupKey`, and a `NotificationTemplate` reference with template variables. The
+hub controller resolves the contact, enforces preferences, and creates one
+`NotificationDelivery` per enabled channel. Services never create
+`NotificationDelivery` resources or talk to providers.
 
 **`NotificationTemplate`** is a reusable template with per-channel content
-blocks — email subject and body, SMS body, push title and body. A single
-template covers all channels; provider controllers select the block matching the
-channel they are delivering on.
+blocks — email subject, HTML body and plain-text body, SMS body, push title and
+body — and typed variable declarations, matching `EmailTemplate`. It can pin a
+specific `NotificationProviderClass` with `spec.providerClassRef`. The hub
+renders the template; provider controllers receive rendered content.
 
 **`NotificationProviderClass`** is a cluster-scoped operator-configured resource
 that registers a delivery provider for a specific channel. It names the channel
 (`email`, `sms`, `push`, `inApp`), the provider identifier, and carries a
 `spec.parametersRef` pointing to a provider-owned configuration resource (e.g.
-`ResendProviderConfig`). The hub reads `NotificationProviderClass` to select the
+`ResendProviderConfig`) that holds public settings only; credentials stay in
+`Secret` objects. The hub reads `NotificationProviderClass` to select the
 right provider when creating a `NotificationDelivery`; the portal lists them to
 discover which channels are available to users. This is the same
 `parametersRef` extensibility pattern used by `PaymentMethodClass` in billing —
@@ -176,33 +215,35 @@ adding a new provider never requires changes to the hub or to any core CRD
 schema.
 
 **`NotificationDelivery`** is created by the hub — one per enabled channel per
-`Notification`. It carries the resolved contact address, the template reference,
-the variables, and a `spec.providerClassRef` that pins it to the
-`NotificationProviderClass` selected for delivery. Provider controllers watch
-`NotificationDelivery` resources whose `spec.providerClassRef` points to a class
-they own, so two email providers (Resend and Loops) can coexist without
-conflicting — each picks up only the deliveries assigned to it.
+`Notification`. It carries the resolved contact address, the rendered content,
+and a `spec.providerClassRef` that pins it to the `NotificationProviderClass`
+selected for delivery. Provider controllers watch `NotificationDelivery`
+resources whose `spec.providerClassRef` points to a class they own. This is the
+only way providers select deliveries, so two email providers (for example
+Resend and Postmark) can coexist without conflicting.
 
 ### How It Works
 
-The following sequence describes the end-to-end flow from a service detecting a
-suspicious login to an email landing in the user's inbox.
+The following sequence describes the end-to-end flow from the fraud service
+flagging a suspicious login to an email landing in the user's inbox.
 
 **1. Service sends a Notification.**
 
-The IAM service detects a login from an unrecognized device. It uses the
-notification SDK to create a cluster-scoped `Notification` resource:
+The fraud service flags a login as suspicious. It uses the notification SDK to
+create a cluster-scoped `Notification` resource:
 
 ```yaml
 apiVersion: notification.miloapis.com/v1alpha1
 kind: Notification
 metadata:
-  generateName: suspicious-login-
+  name: suspicious-login-alert-9f4e2a1b   # derived from dedupKey by the SDK
 spec:
+  dedupKey: "fraud:suspicious-login:evt_8f3k2"
   target:
     userRef:
       name: jsmith
   category: security
+  priority: high
   templateRef:
     name: suspicious-login-alert
   variables:
@@ -211,19 +252,20 @@ spec:
     time: "2026-06-03T14:22:00Z"
 ```
 
-The SDK wraps this in a single `kubectl`-equivalent apply call. The IAM service
+The SDK requires `dedupKey` and derives `metadata.name` from it
+(`<template>-<hash of dedupKey>`), then applies the object. A caller that
+retries `Send` for the same event applies the same object again instead of
+creating a second notification, so the user gets one email. The fraud service
 never references a provider, a channel, or a contact address.
 
 **2. Hub controller resolves the NotificationContact.**
 
 The hub controller watches all cluster-scoped `Notification` resources. On
-observing the new resource, it determines the target type (`UserRef`) and lists
-cluster-scoped `NotificationContact` resources filtered by
-`spec.subjectRef.kind=User` and `spec.subjectRef.name=jsmith`. For a
-`ProjectRef`, the hub checks for a project-level contact first, then walks up to
-the organization-level contact if none is found. For a `UserRef`, the
-user-level contact is authoritative; there is no hierarchy above a specific
-user for user-scoped notifications.
+observing the new resource, it lists cluster-scoped `NotificationContact`
+resources filtered by `spec.subjectRef.kind=User` and
+`spec.subjectRef.name=jsmith`. If none exists, the hub falls back to the user's
+`User.spec.email` with default preferences (see
+[Contact Resolution and Hierarchy](#contact-resolution-and-hierarchy)).
 
 ```yaml
 apiVersion: notification.miloapis.com/v1alpha1
@@ -236,6 +278,8 @@ spec:
     name: jsmith
   email: "jane.smith@example.com"
   preferences:
+    - category: security
+      channels: [email]
     - category: billing
       channels: [email]
     - category: incidents
@@ -244,28 +288,26 @@ spec:
       channels: []   # opted out
 ```
 
-Since `security` is non-suppressible, the controller does not consult
-preferences and proceeds with all configured channels that carry an address.
-
 **3. Hub controller applies preference enforcement.**
 
-For non-`security` categories, the admission webhook on `Notification` creation
-evaluates the resolved contact's preferences against the requested category. If
-the contact has no channel enabled for the requested category, the webhook sets
-`status.phase: Suppressed` and records a condition explaining the suppression.
-No channel-specific CRD is created. The `Notification` resource remains as a
-durable record that a send was requested but suppressed.
+The hub controller evaluates the resolved contact's preferences against the
+requested category. If the contact has no channel enabled for the category,
+the controller sets `status.phase: Suppressed` and records a condition
+explaining the suppression. No `NotificationDelivery` is created.
 
-For `security`, enforcement is bypassed.
+`security` follows the same rule, with one difference: a contact cannot list
+zero channels for `security` (the `NotificationContact` webhook rejects it), so
+a `security` notification always reaches at least one channel the user chose.
 
 **4. Hub controller creates a NotificationDelivery per channel.**
 
 For each channel for which an address exists and delivery is not suppressed, the
-hub selects the default `NotificationProviderClass` for that channel (the one
-annotated `notification.miloapis.com/is-default-class: "true"`) and creates a
-`NotificationDelivery` as a child of the `Notification`. The resolved contact
-address is embedded so provider controllers never need to read
-`NotificationContact` directly:
+hub renders the template's channel block and selects a provider class: the
+template's `spec.providerClassRef` if set, otherwise the default class for that
+channel (the one labeled `notification.miloapis.com/is-default-class: "true"`).
+It then creates a `NotificationDelivery` as a child of the `Notification`. The
+resolved address and rendered content are embedded so provider controllers
+never read `NotificationContact` or `NotificationTemplate`:
 
 ```yaml
 apiVersion: notification.miloapis.com/v1alpha1
@@ -275,29 +317,35 @@ metadata:
   ownerReferences:
     - apiVersion: notification.miloapis.com/v1alpha1
       kind: Notification
-      name: suspicious-login-xk9p2
+      name: suspicious-login-alert-9f4e2a1b
       controller: true
       blockOwnerDeletion: false
 spec:
   channel: email
+  providerClassRef:
+    name: resend-default
   resolvedAddress: "jane.smith@example.com"
-  templateRef:
-    name: suspicious-login-alert
-  variables:
-    device: "Chrome on macOS"
-    location: "São Paulo, BR"
-    time: "2026-06-03T14:22:00Z"
   category: security
+  priority: high
+  content:
+    email:
+      subject: "Suspicious login detected on your account"
+      htmlBody: |
+        <p>We detected a sign-in to your account from a device or location
+        we didn't recognize.</p> ...
+      textBody: |
+        We detected a sign-in to your account from a device or location
+        we didn't recognize. ...
   notificationRef:
-    name: suspicious-login-xk9p2
+    name: suspicious-login-alert-9f4e2a1b
 ```
 
 **5. Provider controller delivers via the channel backend.**
 
-The `resend-provider` controller watches `NotificationDelivery` resources where
-`spec.channel == "email"`. It reads `spec.templateRef`, renders the email
-template block, calls the Resend API with `spec.resolvedAddress`, and patches
-status:
+The `resend-provider` controller watches `NotificationDelivery` resources whose
+`spec.providerClassRef` names a class with `provider: resend`. It calls the
+Resend API with `spec.resolvedAddress` and the rendered `spec.content.email`,
+and patches status:
 
 ```yaml
 status:
@@ -306,8 +354,9 @@ status:
   deliveredAt: "2026-06-03T14:22:04Z"
 ```
 
-A future `twilio-provider` watches the same `NotificationDelivery` kind where
-`spec.channel == "sms"`. No hub changes are required when it is deployed.
+A future `twilio-provider` watches `NotificationDelivery` resources whose
+`spec.providerClassRef` names a class with `provider: twilio`. No hub changes
+are required when it is deployed.
 
 **6. Hub controller aggregates status.**
 
@@ -337,8 +386,8 @@ fundamentally different problem profile from billing events:
 - **Notifications are low-frequency and event-triggered** — suspicious logins,
   quota alerts, billing thresholds. They are not a high-throughput stream where
   etcd becomes a bottleneck.
-- **The `Notification` CR is itself the durable audit record.** Adding NATS or
-  Vector as an intermediate step means the durable record does not exist until a
+- **The `Notification` CR is the durable record of the request.** Adding NATS or
+  Vector as an intermediate step means that record does not exist until a
   consumer processes the message — introducing a window where a notification can
   be silently lost if the consumer is down.
 - **The SDK creating a CR gives synchronous confirmation.** The caller knows the
@@ -362,54 +411,16 @@ controllers and the hub are unaffected by how `Notification` CRs arrive.
 As a platform user, I want to be notified immediately if my account is accessed
 from an unrecognized device so that I can take action to secure my account.
 
-*Experience:* The IAM service detects a login anomaly and fires a `Notification`
-with `category: security` and `templateRef: suspicious-login-alert`. Within
-seconds the user receives an email at the address on their `NotificationContact`.
-Because `security` is non-suppressible, this delivery is not gated on the user's
-channel preferences. The suspicious login detection and event ingestion work are
-tracked as a sub-issue and are prerequisites for this use case going live.
+*Experience:* The fraud service flags a login anomaly and fires a `Notification`
+with `category: security`, `priority: high`, and
+`templateRef: suspicious-login-alert`. Within seconds the user receives an
+email at their verified address, on the channels they chose for `security`. A
+user who never configured a `NotificationContact` still receives it at
+`User.spec.email`.
 
-#### Story 2: Project Owner Sets a Billing Contact
-
-As a project owner, I want to designate a specific person as the billing contact
-for my project so that billing threshold alerts reach them rather than all
-project members.
-
-*Experience:* The owner creates a cluster-scoped `NotificationContact` with
-`spec.subjectRef.kind=Project`, `preferences: [{category: billing, channels: [email]}]`,
-and the billing contact's email address. When the billing service fires a
-`Notification` with
-`target.projectRef` and `category: billing`, the hub resolves this project-level
-contact and routes the alert to the designated person. No user-level contact is
-involved.
-
-#### Story 3: Organization Sets an Incident Escalation Contact
-
-As a platform operator managing a customer organization, I want to configure a
-single escalation contact at the organization level so that any incident
-notification targeting a project in that organization reaches the NOC, unless
-the project owner has configured an override.
-
-*Experience:* The operator creates a cluster-scoped `NotificationContact` with
-`spec.subjectRef.kind=Organization` and `preferences: [{category: incidents, channels: [email]}]`. When
-any service fires an incident notification targeting a project inside that
-organization that has no project-level `NotificationContact`, the hub walks up
-to the organization and delivers to the NOC. A project owner who wants to route
-incidents to a different address creates a project-level `NotificationContact`
-that takes precedence.
-
-#### Story 4: Service Team Sends a Notification Without Knowing the Provider
-
-As a service team building a compute quota alerting feature, I want to notify
-project owners when a quota is approaching its limit without building any
-provider integration or knowing which email system is deployed.
-
-*Experience:* The team creates a `NotificationTemplate` with the quota alert
-content for the `email` channel and fires a `Notification` with
-`target.projectRef` and `category: billing`. The hub resolves the contact,
-enforces preferences, and routes to whichever provider controller is deployed.
-The compute service never imports a provider SDK, never holds API credentials,
-and never retries against an external API.
+Stories for project and organization contacts (a project billing contact, an
+organization incident escalation contact, and service teams sending quota
+alerts to a project) are v1 and are listed under [Future Work](#future-work).
 
 ### Key Capabilities
 
@@ -419,7 +430,7 @@ Services create a `Notification` CR and observe its status. They never interact
 with provider APIs, manage credentials, implement retry logic, or know which
 channel the notification is delivered on. The hub owns all of that.
 
-#### Hierarchy-Aware Contact Resolution
+#### Hierarchy-Aware Contact Resolution (v1)
 
 Following the [GCP Essential Contacts][gcp-essential-contacts] model, a
 `NotificationContact` at the project level overrides the organization-level
@@ -433,8 +444,8 @@ Services targeting a project or organization get the right contact automatically
 Every `Notification` carries a category from a fixed enum: `security`,
 `billing`, `incidents`, `account`, `product-updates`. Each `NotificationContact`
 carries per-category channel preferences. The hub enforces these preferences
-before creating any channel-specific CRDs. The `security` category is
-non-suppressible: delivery always proceeds regardless of preferences.
+before creating any `NotificationDelivery`. A contact cannot opt out of
+`security` entirely: it must list at least one channel for it.
 
 Suppressed notifications are recorded with `status.phase: Suppressed` and a
 condition explaining which category and channel combination was suppressed. The
@@ -443,17 +454,19 @@ auditable.
 
 #### Provider-Pluggable Delivery
 
-Each delivery backend is a standalone controller repo that watches channel-specific
-CRDs and calls a backend API. Adding a new email provider requires a new repo
-and kustomization — no changes to the hub or its CRD schemas. Adding a new
-channel type (SMS, push) requires new channel CRDs and a corresponding provider
-controller, not changes to `Notification` or `NotificationTemplate`.
+Each delivery backend is a standalone controller repo that watches
+`NotificationDelivery` resources assigned to its provider classes and calls a
+backend API. Adding a new email provider requires a new repo, a
+`NotificationProviderClass`, and a kustomization — no changes to the hub or its
+CRD schemas. Adding a new channel type (SMS, push) requires a new channel
+content block on `NotificationTemplate`, a new address field on
+`NotificationContact`, and a provider class and controller for that channel.
 
 #### Cascading Ownership
 
-Channel-specific CRDs created by the hub carry `ownerReferences` pointing to
-their parent `Notification`. Deleting a `Notification` cascades deletion to all
-child channel resources, giving provider controllers the opportunity to cancel
+`NotificationDelivery` resources created by the hub carry `ownerReferences`
+pointing to their parent `Notification`. Deleting a `Notification` cascades
+deletion to all its deliveries, giving provider controllers the opportunity to cancel
 in-flight deliveries via finalizers.
 
 ### Notes / Constraints / Caveats
@@ -466,13 +479,13 @@ cannot define custom categories. The enum is chosen to cover the observable
 universe of notification types needed in v0 and v1 milestones. Custom categories
 are explicitly deferred.
 
-#### `security` Is Non-Suppressible by Design
+#### `security` Cannot Be Turned Off
 
-A user who opts out of all channels still receives `security` notifications.
-This is not a bug — users must be reachable for account security events
-regardless of their preferences. The admission webhook skips preference
-enforcement for `security` and logs this bypass in the `Notification` status
-condition for auditability.
+Users must be reachable for account security events, so a contact cannot opt
+out of `security` entirely: the `NotificationContact` webhook rejects a
+`security` preference with zero channels. The user still chooses which
+channels `security` uses, so once SMS exists, a user who chose email only is
+not sent SMS.
 
 #### Email-Only in v0
 
@@ -481,29 +494,43 @@ per-channel content blocks for `email`, `sms`, and `push`. A template that
 omits a channel block will cause the hub to skip that channel when it becomes
 supported — this is not an error.
 
-#### Contact Addresses Are Not Validated Against Identity
+#### v0 Sends Only to the User's Own Verified Email
 
-The email address stored on `NotificationContact` is not required to match a
-verified identity in the IAM system. Contacts targeting external stakeholders
-(e.g. a vendor's NOC pager address) are intentional. Validation that the address
-belongs to a platform user is a future enhancement if needed.
+Until an address is verified, the platform must not send to it; otherwise it
+could be used to send mail to arbitrary addresses. v0 is therefore limited to
+user targets, and a user contact's `email` must equal the user's
+`User.spec.email` with `User.status.emailVerification: Verified`. The webhook
+rejects any other address. Free-text addresses, such as a vendor's NOC pager
+or a shared billing mailbox, need an address verification flow and arrive with
+project and organization contacts in v1.
 
 #### One NotificationContact Per Subject in v0
 
-In v0, the hub resolves a single `NotificationContact` per subject (one per
-`User`, `Project`, or `Organization`). Multiple contacts per subject with
-different category assignments are a v1+ capability.
+v0 does not solve the project and organization case. One contact per subject
+with a single email address does not deliver what Essential Contacts provides:
+
+- A project cannot have a billing contact and a separate technical contact.
+- A project contact overrides the organization contact for every category,
+  including categories it has opted out of. A project that sets `billing: []`
+  suppresses billing alerts instead of falling back to the organization.
+- A contact holds one email address, so a notification cannot go to more than
+  one person.
+- Billing accounts are not a subject kind, although billing notifications
+  belong there.
+
+Per-category contacts, multiple recipients, and billing account subjects are
+[Future Work](#future-work).
 
 ### Risks and Mitigations
 
 | Risk | Mitigation |
 | ------ | ------------ |
-| Contact not found at any hierarchy level | Hub sets `status.phase: Failed` with reason `ContactNotResolved`. The notification is a durable record; an operator can create the missing contact and re-trigger by patching `spec.retryAfter`. Alert fires on `notification_resolution_failures_total > 0`. |
-| Preference enforcement races with contact updates | Preferences are evaluated at webhook admission time and again by the hub controller during fan-out. If they diverge (e.g. contact updated mid-flight), the controller's view wins. The admission webhook result is advisory for fast rejection, not authoritative. |
-| `security` bypass creates a channel for audit-logging | Every bypass of preference enforcement for the `security` category is recorded in `Notification.status.conditions` with `reason: SecurityCategoryNonSuppressible`. This creates a per-notification audit trail without requiring a separate system. |
+| No contact and no verified email for a user target | The hub falls back to `User.spec.email` when no `NotificationContact` exists. If that email is not verified, the hub sets `status.phase: Failed` with reason `ContactNotResolved` and re-reconciles when the `User` changes. Alert fires on `notification_resolution_failures_total > 0`. |
+| Duplicate notifications from caller retries | `spec.dedupKey` is required. The SDK derives `metadata.name` from it, so a retried send applies the same object. |
+| Preference enforcement races with contact updates | Preferences are evaluated only by the hub controller. A contact updated mid-flight applies on the next reconcile. |
 | Provider controller outage silently halts delivery | `NotificationDelivery` exposes `status.phase` and conditions. The hub aggregates these into `Notification.status.channels[*].phase`. Alert fires on `notification_delivery_failures_total` by channel. |
-| Template renders with missing variables | The hub validates that all variable keys declared in `NotificationTemplate.spec.requiredVariables` are present in `Notification.spec.variables` at admission time. Missing variables are a hard rejection — `status.phase: Failed` with `reason: TemplateMissingVariables`. |
-| Suppressed notifications are silently lost | Suppressed notifications remain as CRs with `status.phase: Suppressed` and a structured condition. They are never deleted by the hub controller; retention is governed by the cluster's object lifecycle policy. |
+| Template renders with missing variables | The `Notification` admission webhook checks `spec.variables` against the template's variable declarations and rejects the create if a required variable is missing or a `url` variable does not parse. No object is created, so there is no status to set. |
+| Suppressed notifications are silently lost | Suppressed notifications keep `status.phase: Suppressed` and a condition until the TTL expires them, and every send and suppression is recorded in the activity system (see [Retention and Audit](#retention-and-audit)). |
 | `NotificationContact` orphaned if subject is deleted while hub webhook is down | The ownerReference is set at admission time. If the hub webhook is unavailable when a contact is created, the ownerReference may be missing and the contact will not be GC'd when the subject is deleted. The validating webhook also rejects contacts for non-existent subjects — both webhooks should be treated as required (failClosed policy). |
 
 ## Design Details
@@ -512,33 +539,65 @@ different category assignments are a v1+ capability.
 
 | Resource | Scope | Owner | Purpose |
 | --- | --- | --- | --- |
-| `NotificationProviderClass` | Cluster | Operator | Registers a delivery provider for a channel; carries `parametersRef` to provider-specific config |
+| `NotificationProviderClass` | Cluster | Operator | Registers a delivery provider for a channel; carries `parametersRef` to provider-specific config (public settings only) |
 | `NotificationContact` | Cluster | Notification Hub | Contact address and per-category channel preferences at user, project, or org level |
-| `Notification` | Cluster | Notification Hub | Send request: target, category, template, variables |
-| `NotificationTemplate` | Cluster | Notification Hub | Per-channel content templates referenced by deliveries |
-| `NotificationDelivery` | Cluster | Notification Hub | One per enabled channel per Notification; carries resolved address, template, and providerClassRef |
+| `Notification` | Cluster | Notification Hub | Send request: target, category, priority, dedup key, template, variables |
+| `NotificationTemplate` | Cluster | Notification Hub | Per-channel content templates with typed variables; optional provider class |
+| `NotificationDelivery` | Cluster | Notification Hub | One per enabled channel per Notification; carries resolved address, rendered content, and providerClassRef |
 
-Future channel resources (`SMS`, `SMSTemplate`, `Push`, `PushTemplate`,
-`PushDevice`, `InAppNotification`) follow the same pattern and are out of scope
-for v0.
+New channels do not add per-channel send CRDs: they add a content block on
+`NotificationTemplate`, an address field on `NotificationContact`, and a
+`NotificationProviderClass` and provider controller. Push also needs a
+`PushDevice` CRD for device tokens, and the in-app inbox needs an
+`InAppNotification` CRD; both are future work.
 
-**All resources are cluster-scoped.** Notification records are audit-relevant:
-they evidence that a delivery was requested, suppressed, or failed for a given
-target at a given time. If these resources were namespace-scoped alongside their
-subjects, deleting a project or organization would cascade-delete that history.
-Cluster scope decouples record retention from subject lifecycle — a deleted
-project's `Notification` and `NotificationDelivery` history remains queryable
-by platform operators. `User`, `Project`, and `Organization` are themselves
-cluster-scoped (`scope=Cluster`), which also allows ownerReferences to be used
-on `NotificationContact` for garbage collection without cross-scope restrictions.
+**All resources are cluster-scoped.** `User`, `Project`, and `Organization` are
+cluster-scoped (`scope=Cluster`), which lets `NotificationContact` use
+ownerReferences for garbage collection. Deleting a project or organization does
+not cascade-delete the `Notification` and `NotificationDelivery` objects sent
+about it. This is weaker than it sounds: contacts are garbage collected with
+their subject, so what survives is notification history with references to a
+subject that no longer exists, and that history expires with the TTL (see
+[Retention and Audit](#retention-and-audit)).
 
 `Notification` is the only resource platform services create directly.
 `NotificationContact` and `NotificationTemplate` are configuration resources
 managed by operators or users via the portal.
 
+### Tenancy and Parent Contexts
+
+Cluster scope differs from how tenant-facing resources work elsewhere in Milo:
+`Contact` and `Email` are namespaced with
+`discovery.miloapis.com/parent-contexts=Platform,User`, and billing's tenant
+resources live in the organization namespace with
+`parent-contexts=Organization`. Each notification resource declares the
+contexts it is visible in:
+
+| Resource | Parent contexts |
+| --- | --- |
+| `NotificationContact` | `Platform,User` (v1 adds `Organization,Project`) |
+| `Notification` | `Platform,User` |
+| `NotificationDelivery` | `Platform` |
+| `NotificationTemplate` | `Platform` |
+| `NotificationProviderClass` | `Platform` |
+
+The `parent-contexts` annotation only controls which resource *types* appear in
+API discovery for a context (milo `docs/architecture/discovery-contexts.md`).
+It does not limit which *objects* a request can read. For a request in a user
+context, access to a contact or notification is checked through IAM, with
+`User` as the parent resource (see [IAM and Access Control](#iam-and-access-control)),
+and the `NotificationContact` webhook checks ownership on writes.
+
+**Open question:** how a list request in a user context is limited to that
+user's objects for a cluster-scoped kind. `Contact` gets this from being
+namespaced. If cluster-scoped kinds cannot be filtered per tenant, the
+tenant-facing kinds (`NotificationContact`, `Notification`) should be
+namespaced like `Contact`.
+
 ### NotificationContact Resource
 
-`NotificationContact` is cluster-scoped. `User`, `Project`, and `Organization`
+`NotificationContact` is cluster-scoped. v0 admits `spec.subjectRef.kind: User`
+only; project and organization contacts are v1. `User`, `Project`, and `Organization`
 are all cluster-scoped resources in the Milo platform (`scope=Cluster` in their
 kubebuilder markers). `NotificationContact` follows the same scope so that
 ownerReferences can be used for native Kubernetes garbage collection — a
@@ -556,13 +615,13 @@ controller indexes contacts by subject for efficient lookup.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `subjectRef.kind` | enum | Yes | The kind of the resource this contact belongs to. One of `User`, `Project`, `Organization`. |
+| `subjectRef.kind` | enum | Yes | The kind of the resource this contact belongs to. One of `User`, `Project`, `Organization`. v0: `User` only. |
 | `subjectRef.name` | string | Yes | The name of the subject resource. Must reference an existing resource of the given kind. |
-| `email` | string | No | Email address for email channel delivery |
+| `email` | string | No | Email address for email channel delivery. v0: must equal the user's verified `User.spec.email`. |
 | `phone` | string | No | E.164-formatted phone number. Reserved for SMS in v1+. |
-| `preferences` | list | No | Per-category channel preference rules. Absent entries mean all channels are enabled. |
-| `preferences[].category` | enum | Yes | One of `security`, `billing`, `incidents`, `account`, `product-updates`. `security` preference entries are stored but not enforced. |
-| `preferences[].channels` | list | Yes | Channels enabled for this category. Empty list means opted out of all channels for this category. |
+| `preferences` | list | No | Per-category channel preference rules. A category with no entry has all channels enabled, except `product-updates`, which is off. |
+| `preferences[].category` | enum | Yes | One of `security`, `billing`, `incidents`, `account`, `product-updates`. |
+| `preferences[].channels` | list | Yes | Channels enabled for this category. Empty list means opted out of all channels for this category. Must not be empty for `security`. |
 
 **Example — user contact with selective preferences:**
 
@@ -578,6 +637,8 @@ spec:
   email: "jane.smith@example.com"
   phone: "+15105550123"
   preferences:
+    - category: security
+      channels: [email]
     - category: billing
       channels: [email]
     - category: incidents
@@ -585,10 +646,10 @@ spec:
     - category: account
       channels: [email]
     - category: product-updates
-      channels: []   # opted out of all product update notifications
+      channels: []   # opted out (also the default)
 ```
 
-**Example — project contact delegating billing alerts:**
+**Example — project contact delegating billing alerts (v1):**
 
 ```yaml
 apiVersion: notification.miloapis.com/v1alpha1
@@ -607,7 +668,7 @@ spec:
       channels: [email]
 ```
 
-**Example — organization contact as fallback:**
+**Example — organization contact as fallback (v1):**
 
 ```yaml
 apiVersion: notification.miloapis.com/v1alpha1
@@ -646,9 +707,27 @@ metadata:
 ```
 
 The ownerReference is injected by the defaulting webhook at creation time and is
-immutable thereafter. The hub's validating webhook rejects creation of a
-`NotificationContact` whose `spec.subjectRef` does not resolve to an existing
-resource, preventing orphaned contacts.
+immutable thereafter.
+
+**Admission validation:**
+
+The validating webhook rejects a `NotificationContact` when:
+
+1. `spec.subjectRef` does not resolve to an existing resource, preventing
+   orphaned contacts.
+2. The caller is not allowed to manage contacts for the subject. Without this
+   check, anyone who can create a `NotificationContact` could register as the
+   contact for someone else's user, project, or organization and receive its
+   security and billing notifications. For user contacts, the caller must be
+   the user, the same check milo's contact webhooks make with
+   `ValidateContactOwnership`. For project and organization contacts (v1), the
+   caller must be allowed to manage the project or organization, checked
+   through IAM.
+3. Another `NotificationContact` already exists for the same subject. There is
+   one contact per subject.
+4. The address is not allowed (v0: `email` differs from the user's verified
+   `User.spec.email`).
+5. A `security` preference lists zero channels.
 
 **Status conditions:**
 
@@ -663,7 +742,8 @@ resource, preventing orphaned contacts.
 
 `Notification` is cluster-scoped. Services create it without a namespace. The
 target is expressed via `spec.target`, referencing cluster-scoped subject
-resources (`User`, `Project`, or `Organization`) by name. Because all subjects
+resources (`User`, `Project`, or `Organization`) by name. v0 admits `userRef`
+only. Because all subjects
 and all notification resources are cluster-scoped, no cross-scope inconsistencies
 exist and ownerReferences work uniformly throughout the resource graph.
 
@@ -671,12 +751,17 @@ exist and ownerReferences work uniformly throughout the resource graph.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `dedupKey` | string | Yes | Idempotency key, unique per logical event. The SDK derives `metadata.name` from it, so a retried send applies the same object instead of creating a second one. |
 | `target.userRef.name` | string | Conditional | Target user. Mutually exclusive with `projectRef` and `orgRef`. |
-| `target.projectRef.name` | string | Conditional | Target project. Hub resolves the project-level contact, falling back to org. |
-| `target.orgRef.name` | string | Conditional | Target organization. Hub resolves the org-level contact. |
+| `target.projectRef.name` | string | Conditional | Target project (v1). Hub resolves the project-level contact, falling back to org. |
+| `target.orgRef.name` | string | Conditional | Target organization (v1). Hub resolves the org-level contact. |
 | `category` | enum | Yes | `security`, `billing`, `incidents`, `account`, or `product-updates`. |
-| `templateRef.name` | string | Yes | Name of the cluster-scoped `NotificationTemplate` the same namespace. |
-| `variables` | map[string]string | No | Key-value pairs interpolated into the template. Must satisfy `NotificationTemplate.spec.requiredVariables`. |
+| `priority` | enum | No | `low`, `normal` (default), or `high`, matching `Email.spec.priority`. Passed through to the delivery. |
+| `templateRef.name` | string | Yes | Name of the cluster-scoped `NotificationTemplate`. |
+| `variables` | map[string]string | No | Key-value pairs interpolated into the template. Must satisfy the template's variable declarations. |
+
+**The spec is immutable.** The validating webhook rejects updates to `spec`; the
+hub reports progress through `status` only.
 
 **Status fields:**
 
@@ -687,7 +772,7 @@ exist and ownerReferences work uniformly throughout the resource graph.
 | `channels` | list | Per-channel delivery status |
 | `channels[].channel` | enum | Channel type (`email`, `sms`, `push`, `inApp`) |
 | `channels[].phase` | enum | `Pending`, `Delivered`, `Failed`, `Suppressed` |
-| `channels[].ref` | object | Reference to the child channel CRD (`kind`, `name`) |
+| `channels[].ref` | object | Reference to the child `NotificationDelivery` (`kind`, `name`) |
 | `conditions` | list | Standard Kubernetes condition list |
 | `observedGeneration` | int | Generation last observed by the hub controller |
 
@@ -697,12 +782,14 @@ exist and ownerReferences work uniformly throughout the resource graph.
 apiVersion: notification.miloapis.com/v1alpha1
 kind: Notification
 metadata:
-  name: suspicious-login-xk9p2
+  name: suspicious-login-alert-9f4e2a1b
 spec:
+  dedupKey: "fraud:suspicious-login:evt_8f3k2"
   target:
     userRef:
       name: jsmith
   category: security
+  priority: high
   templateRef:
     name: suspicious-login-alert
   variables:
@@ -751,10 +838,27 @@ status:
       message: "Category 'product-updates' has no enabled channels for the resolved contact."
 ```
 
+**Delivery failures and terminal states:**
+
+- Provider controllers retry transient delivery failures with backoff, up to a
+  retry limit set in the provider config. A delivery is terminally `Failed`
+  when the provider returns a non-retryable error (invalid address, hard
+  bounce, policy rejection) or the retry limit is reached.
+- A `Notification` is `Failed` when none of its deliveries succeeded and at
+  least one is terminally failed, and `PartiallyDelivered` when some succeeded
+  and some failed.
+- `ContactNotResolved` is not terminal: the hub re-reconciles the
+  notification when the target `User` changes.
+- Because the spec is immutable, re-sending after a terminal failure means
+  creating a new `Notification` with a new `dedupKey`.
+
 ### NotificationTemplate Resource
 
 `NotificationTemplate` is cluster-scoped. It carries per-channel content
-blocks. The hub selects the block matching the channel it is delivering on. A
+blocks and typed variable declarations, matching the existing `EmailTemplate`.
+The hub renders the block for the channel it is delivering on and puts the
+rendered content on the `NotificationDelivery`, so rendering happens once, in
+the hub, not in every provider repo. A
 template that omits a channel block causes the hub to skip that channel when it
 is supported — this is not an error, and allows templates to be written before
 all channel types are deployed.
@@ -763,9 +867,13 @@ all channel types are deployed.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `requiredVariables` | []string | No | Variable keys that must be present in any `Notification.spec.variables` referencing this template. Validated at admission. |
+| `variables[].name` | string | Yes | Variable name used in the content blocks. |
+| `variables[].required` | bool | Yes | Whether a `Notification` must supply the variable. Validated at admission. |
+| `variables[].type` | enum | No | `string` (default) or `url`. A `url` value must parse as a URL. Validated at admission. |
+| `providerClassRef.name` | string | No | `NotificationProviderClass` to use for notifications from this template. Unset means the default class for each channel. |
 | `channels.email.subject` | string | Conditional | Email subject line. Go template syntax. Required if `channels.email` is present. |
-| `channels.email.bodyTemplate` | string | Conditional | Email body in HTML. Go template syntax. Required if `channels.email` is present. |
+| `channels.email.htmlBody` | string | Conditional | Email body in HTML. Go template syntax. Required if `channels.email` is present. |
+| `channels.email.textBody` | string | No | Email body in plain text. Go template syntax. |
 | `channels.sms.bodyTemplate` | string | No | SMS message body. Go template syntax. Reserved for v1+. |
 | `channels.push.title` | string | No | Push notification title. Go template syntax. Reserved for v1+. |
 | `channels.push.bodyTemplate` | string | No | Push notification body. Go template syntax. Reserved for v1+. |
@@ -778,14 +886,20 @@ kind: NotificationTemplate
 metadata:
   name: suspicious-login-alert
 spec:
-  requiredVariables:
-    - device
-    - location
-    - time
+  variables:
+    - name: device
+      required: true
+      type: string
+    - name: location
+      required: true
+      type: string
+    - name: time
+      required: true
+      type: string
   channels:
     email:
       subject: "Suspicious login detected on your account"
-      bodyTemplate: |
+      htmlBody: |
         <p>We detected a sign-in to your account from a device or location
         we didn't recognize.</p>
         <ul>
@@ -796,6 +910,17 @@ spec:
         <p>If this was you, no action is needed. If you don't recognize
         this activity, please change your password immediately and review
         your active sessions.</p>
+      textBody: |
+        We detected a sign-in to your account from a device or location
+        we didn't recognize.
+
+        Device: {{ .device }}
+        Location: {{ .location }}
+        Time: {{ .time }}
+
+        If this was you, no action is needed. If you don't recognize this
+        activity, please change your password immediately and review your
+        active sessions.
 ```
 
 ### Contact Resolution and Hierarchy
@@ -809,16 +934,19 @@ controller follows object references, not naming conventions.
 1. Read `spec.target`. Determine the target type: `UserRef`, `ProjectRef`, or
    `OrgRef`.
 2. For a **`UserRef`**: list `NotificationContact` resources where
-   `spec.subjectRef.kind=User` and `spec.subjectRef.name=<user>`. User-level
-   contacts have no parent in the hierarchy for user-scoped notifications. If no
-   contact exists, set `status.phase: Failed` with reason `ContactNotResolved`.
-3. For a **`ProjectRef`**: list `NotificationContact` resources where
+   `spec.subjectRef.kind=User` and `spec.subjectRef.name=<user>`. If none
+   exists, fall back to `User.spec.email` with default preferences, so a user
+   who never opened the notification settings still receives security alerts.
+   If the email is not verified (`User.status.emailVerification` is not
+   `Verified`), set `status.phase: Failed` with reason `ContactNotResolved`.
+3. For a **`ProjectRef`** (v1): list `NotificationContact` resources where
    `spec.subjectRef.kind=Project` and `spec.subjectRef.name=<project>`. If found,
-   use it. If not found, read the project's `spec.organizationRef`, then list
+   use it. If not found, read the project's `spec.ownerRef` (kind
+   `Organization`), then list
    contacts where `spec.subjectRef.kind=Organization` and
    `spec.subjectRef.name=<org>`. If neither exists, set `status.phase: Failed`
    with reason `ContactNotResolved`.
-4. For an **`OrgRef`**: list contacts where `spec.subjectRef.kind=Organization`
+4. For an **`OrgRef`** (v1): list contacts where `spec.subjectRef.kind=Organization`
    and `spec.subjectRef.name=<org>` directly. If not found, `status.phase: Failed`
    with reason `ContactNotResolved`.
 
@@ -830,9 +958,10 @@ because `NotificationContact` is cluster-scoped.
 This model aligns with [GCP Essential Contacts][gcp-essential-contacts] in its
 key properties: contacts are set at resource boundaries, inheritance flows up
 the hierarchy, and a lower-level contact overrides a higher-level one for all
-categories it covers. The primary simplification in v0 is that a single contact
-resource covers all categories, rather than GCP's model of assigning contacts
-per category per level.
+categories it covers. It differs from GCP in that a single contact resource
+covers all categories, rather than GCP's model of assigning contacts per
+category per level. The consequences are listed in
+[One NotificationContact Per Subject in v0](#one-notificationcontact-per-subject-in-v0).
 
 ### Category-Based Routing and Preference Enforcement
 
@@ -841,55 +970,57 @@ preferences before creating any child CRDs.
 
 **Preference evaluation logic:**
 
-1. If `spec.category == security`, skip preference evaluation entirely and
-   proceed with all channels for which an address is configured. Record a
-   condition on the `Notification` with `reason: SecurityCategoryNonSuppressible`.
-2. Otherwise, find the preference entry in the resolved contact's
-   `spec.preferences` where `category` matches `spec.category`.
+1. Find the preference entry in the resolved contact's `spec.preferences` where
+   `category` matches `spec.category`.
    - If no preference entry exists for the category, treat all configured
-     channels as enabled (opt-in by default for unconfigured categories).
+     channels as enabled, except for `product-updates`, which is off unless
+     the contact opts in. Product updates are marketing mail, and sending it
+     without an opt-in is a consent decision, not a hub default.
    - If a preference entry exists, deliver only to channels listed in
-     `channels`. An empty `channels` list means fully opted out.
-3. For each channel that is enabled and has a configured address on the contact,
-   create a child `NotificationDelivery` with the resolved address embedded.
-4. If no channel is enabled or no address exists for any enabled channel, set
+     `channels`. An empty `channels` list means fully opted out. This cannot
+     happen for `security`, which the contact webhook requires to list at
+     least one channel.
+2. For each channel that is enabled and has a configured address on the contact,
+   create a child `NotificationDelivery` with the resolved address and rendered
+   content embedded.
+3. If no channel is enabled or no address exists for any enabled channel, set
    `status.phase: Suppressed` and record a condition.
 
 **Admission webhook behavior:**
 
-The hub's admission webhook performs a fast-path check at `Notification`
-creation time. If the resolved contact is reachable and all channels for the
-requested category are suppressed, the webhook sets the initial status to
-`Suppressed` synchronously, avoiding unnecessary queuing. For `security`
-notifications, the webhook approves unconditionally.
-
-The controller re-evaluates at reconcile time. The webhook result is not
-authoritative for the final delivery decision — it is an optimization to avoid
-enqueuing work that will immediately suppress.
+The `Notification` admission webhook does not resolve contacts or evaluate
+preferences, and it cannot write status: with the status subresource enabled,
+status is dropped on create. It only rejects malformed requests: no target or
+more than one, a v1 target in v0, a missing `dedupKey`, a missing template, a
+missing required variable, or a `url` variable that does not parse. A rejected
+request creates no object. Suppression is decided by the hub controller and
+recorded in `status`.
 
 ### NotificationProviderClass Resource
 
 `NotificationProviderClass` is cluster-scoped and created by platform operators.
 It registers a delivery provider for a specific channel, names the provider, and
 carries a `spec.parametersRef` pointing to a provider-owned configuration
-resource that holds provider-specific settings (API keys, sender addresses, app
-bundle IDs). `NotificationProviderClass` itself has no provider-specific fields
+resource that holds provider-specific public settings (sender addresses, app
+bundle IDs). The configuration resource carries no credentials: API keys stay
+in `Secret` objects, the same rule billing applies to `StripeProviderConfig`. `NotificationProviderClass` itself has no provider-specific fields
 — all provider config lives in the referenced resource. This follows the same
 `parametersRef` extensibility pattern as `PaymentMethodClass` in billing and the
 Kubernetes Gateway API's `GatewayClass`.
 
 A `NotificationProviderClass` is designated as the default for its channel by
-the annotation `notification.miloapis.com/is-default-class: "true"`. The hub
-selects the default class for a channel when creating `NotificationDelivery`
-unless a specific class is configured. Only one class may hold the default
-annotation per channel.
+the label `notification.miloapis.com/is-default-class: "true"`, matching
+billing's `billing.miloapis.com/is-default-class`, so the hub can find the
+default with a label selector. The hub uses the default class for a channel
+unless the `NotificationTemplate` sets `spec.providerClassRef`. Only one class
+may hold the default label per channel.
 
 **Spec fields:**
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `channel` | enum | Yes | The delivery channel this class handles. One of `email`, `sms`, `push`, `inApp`. |
-| `provider` | string | Yes | Provider identifier (e.g. `resend`, `loops`, `twilio`, `apns`, `fcm`). Matched by provider controllers to self-select. |
+| `provider` | string | Yes | Provider identifier (e.g. `resend`, `postmark`, `twilio`, `apns`, `fcm`). Identifies which provider controller owns the class. |
 | `parametersRef.group` | string | Yes | API group of the provider-specific configuration resource. |
 | `parametersRef.kind` | string | Yes | Kind of the provider-specific configuration resource. |
 | `parametersRef.name` | string | Yes | Name of the provider-specific configuration resource. |
@@ -901,7 +1032,7 @@ apiVersion: notification.miloapis.com/v1alpha1
 kind: NotificationProviderClass
 metadata:
   name: resend-default
-  annotations:
+  labels:
     notification.miloapis.com/is-default-class: "true"
 spec:
   channel: email
@@ -912,21 +1043,23 @@ spec:
     name: default
 ```
 
-**Example — Loops as a secondary email provider:**
+**Example — Postmark as a secondary email provider:**
 
 ```yaml
 apiVersion: notification.miloapis.com/v1alpha1
 kind: NotificationProviderClass
 metadata:
-  name: loops-marketing
+  name: postmark-marketing
 spec:
   channel: email
-  provider: loops
+  provider: postmark
   parametersRef:
-    group: loops.notification.miloapis.com
-    kind: LoopsProviderConfig
+    group: postmark.notification.miloapis.com
+    kind: PostmarkProviderConfig
     name: default
 ```
+
+A template selects this class with `spec.providerClassRef: {name: postmark-marketing}`.
 
 **Example — Twilio for SMS (v1+):**
 
@@ -935,7 +1068,7 @@ apiVersion: notification.miloapis.com/v1alpha1
 kind: NotificationProviderClass
 metadata:
   name: twilio-default
-  annotations:
+  labels:
     notification.miloapis.com/is-default-class: "true"
 spec:
   channel: sms
@@ -947,8 +1080,8 @@ spec:
 ```
 
 The portal lists all `NotificationProviderClass` resources to discover which
-channels are available on the platform. It follows `parametersRef` to read
-provider-specific configuration it needs to render channel-specific UI (for
+channels are available on the platform. It follows `parametersRef` to read the
+public provider settings it needs to render channel-specific UI (for
 example, a push provider config might expose app bundle IDs for device
 registration flows).
 
@@ -957,24 +1090,25 @@ registration flows).
 `NotificationDelivery` is cluster-scoped and created by the hub — one per
 enabled channel per `Notification`. It carries everything a provider controller
 needs to deliver a notification: the channel type, the resolved contact address,
-the template reference, and the interpolation variables. Provider controllers
-never read `NotificationContact` directly; the hub resolves the address and
-embeds it here.
+and the rendered content. Provider controllers never read `NotificationContact`
+or `NotificationTemplate`; the hub resolves the address, renders the content,
+and embeds both here.
 
 An ownerReference back to the parent `Notification` (with
-`blockOwnerDeletion: false`) ensures `NotificationDelivery` records are retained
-for the same lifetime as their parent.
+`blockOwnerDeletion: false`) deletes the delivery with its parent.
 
 **Spec fields:**
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `channel` | enum | Channel type: `email`, `sms`, `push`, `inApp` |
-| `providerClassRef.name` | string | Name of the `NotificationProviderClass` selected for this delivery. Provider controllers filter on this field to self-select. |
-| `resolvedAddress` | string | Contact address for this channel resolved from `NotificationContact` (email address, E.164 phone number, or push device token) |
-| `templateRef.name` | string | Name of the cluster-scoped `NotificationTemplate` to render |
-| `variables` | map[string]string | Variables interpolated into the template at delivery time |
+| `channel` | enum | Channel type: `email`, `sms`, `push`, `inApp`. Informational; providers do not select on it. |
+| `providerClassRef.name` | string | Name of the `NotificationProviderClass` selected for this delivery. The only field provider controllers select on. |
+| `resolvedAddress` | string | Contact address for this channel resolved by the hub (email address or E.164 phone number) |
+| `content.email.subject` | string | Rendered email subject |
+| `content.email.htmlBody` | string | Rendered HTML email body |
+| `content.email.textBody` | string | Rendered plain-text email body |
 | `category` | enum | Notification category, passed through for provider-side context |
+| `priority` | enum | Priority, passed through from the `Notification` |
 | `notificationRef.name` | string | Name of the parent `Notification` |
 
 **Status fields:**
@@ -996,7 +1130,7 @@ metadata:
   ownerReferences:
     - apiVersion: notification.miloapis.com/v1alpha1
       kind: Notification
-      name: suspicious-login-xk9p2
+      name: suspicious-login-alert-9f4e2a1b
       controller: true
       blockOwnerDeletion: false
 spec:
@@ -1004,15 +1138,17 @@ spec:
   providerClassRef:
     name: resend-default
   resolvedAddress: "jane.smith@example.com"
-  templateRef:
-    name: suspicious-login-alert
-  variables:
-    device: "Chrome on macOS"
-    location: "São Paulo, BR"
-    time: "2026-06-03T14:22:00Z"
   category: security
+  priority: high
+  content:
+    email:
+      subject: "Suspicious login detected on your account"
+      htmlBody: |
+        <p>We detected a sign-in to your account ...</p>
+      textBody: |
+        We detected a sign-in to your account ...
   notificationRef:
-    name: suspicious-login-xk9p2
+    name: suspicious-login-alert-9f4e2a1b
 status:
   phase: Delivered
   providerMessageId: "msg_3Kp9xAb"
@@ -1022,30 +1158,31 @@ status:
 ### Provider Controller Pattern
 
 A provider controller is a standalone service that watches `NotificationDelivery`
-resources filtered by `spec.channel`, renders the template, calls its external
-backend, and patches `NotificationDelivery` status. The hub never changes when a
+resources assigned to its provider classes, calls its external backend with the
+rendered content, and patches `NotificationDelivery` status. The hub never changes when a
 new provider or channel is added.
 
 **Responsibilities of a provider controller:**
 
 1. Watch `NotificationDelivery` resources where `spec.providerClassRef.name`
    matches a `NotificationProviderClass` the controller owns (identified by
-   `spec.provider`). This is how two email providers coexist — `resend-provider`
-   picks up deliveries with `providerClassRef: resend-default`; `loops-provider`
-   picks up those with `providerClassRef: loops-marketing`.
-2. Read `spec.templateRef` and render the matching channel block from the
-   `NotificationTemplate` using `spec.variables`.
-3. Call the external backend API using `spec.resolvedAddress` as the
-   destination. Provider credentials are read from the resource referenced by
-   the `NotificationProviderClass.spec.parametersRef` — never hardcoded or
-   placed on the CRD itself.
-4. Patch `NotificationDelivery` status with `phase: Delivered` or
-   `phase: Failed`, a provider message ID, and a delivery timestamp.
+   `spec.provider`). This is the only selection mechanism, and it is how two
+   email providers coexist: `resend-provider` picks up deliveries with
+   `providerClassRef: resend-default`; a Postmark provider picks up those with
+   `providerClassRef: postmark-marketing`.
+2. Call the external backend API using `spec.resolvedAddress` as the
+   destination and `spec.content` as the message. Providers do not render
+   templates. Credentials come from a `Secret` referenced by the provider
+   config — never hardcoded or placed on a CRD.
+3. Patch `NotificationDelivery` status with `phase: Delivered` or
+   `phase: Failed`, a provider message ID, and a delivery timestamp. Retry
+   transient failures as described in
+   [Delivery failures and terminal states](#notification-resource).
 
 **Adding a new provider — Postmark for email:**
 
 1. A `PostmarkProviderConfig` CRD and a `postmark-provider` controller repo.
-2. A `NotificationProviderConfig` for `channel: email, provider: postmark`
+2. A `NotificationProviderClass` for `channel: email, provider: postmark`
    with `parametersRef` pointing to a `PostmarkProviderConfig`.
 3. A kustomization deploying the controller and its credentials.
 4. Zero changes to the hub, `Notification`, `NotificationDelivery`, or
@@ -1060,12 +1197,12 @@ new provider or channel is added.
    and contacts carry `spec.phone`, the hub automatically creates
    `NotificationDelivery` resources for the SMS channel.
 
-**Reference implementations:**
+**Reference implementation:**
 
-The `resend-provider` and `loops-provider` are the v0 reference implementations.
-Both watch `NotificationDelivery` filtered by `spec.providerClassRef` and deliver
-via the Resend and Loops APIs respectively. They are the template for all future
-provider controller implementations.
+`resend-provider` is the v0 reference implementation: it watches
+`NotificationDelivery` filtered by `spec.providerClassRef` and delivers via the
+Resend API. It is the only email delivery provider today; `loops-provider`
+reconciles `Contact` and `ContactGroup` only and sends no email.
 
 ### Notification SDK
 
@@ -1080,14 +1217,20 @@ type NotificationClient interface {
 
 // SendRequest is the input to a notification send.
 type SendRequest struct {
+    // DedupKey is required and unique per logical event. The SDK rejects a
+    // Send without it and derives the Notification name from it, so retrying
+    // Send for the same event does not create a second notification.
+    DedupKey string
     // Target identifies who to notify. Exactly one of UserRef, ProjectRef,
-    // or OrgRef must be set.
+    // or OrgRef must be set. v0 accepts UserRef only.
     Target NotificationTarget
     // Category is the notification category. Determines preference enforcement.
     Category Category
+    // Priority is low, normal, or high. Empty means normal.
+    Priority Priority
     // TemplateRef names the cluster-scoped NotificationTemplate to use.
     TemplateRef string
-    // Variables are interpolated into the template at delivery time.
+    // Variables are interpolated into the template by the hub.
     Variables map[string]string
 }
 
@@ -1110,20 +1253,31 @@ const (
     CategoryProductUpdates Category = "product-updates"
 )
 
+// Priority matches Email.spec.priority.
+type Priority string
+
+const (
+    PriorityLow    Priority = "low"
+    PriorityNormal Priority = "normal"
+    PriorityHigh   Priority = "high"
+)
+
 // NotificationRef is returned from a successful Send call.
 type NotificationRef struct {
     Name string
 }
 ```
 
-**Example usage — IAM service detects suspicious login:**
+**Example usage — fraud service flags a suspicious login:**
 
 ```go
 ref, err := notifClient.Send(ctx, notification.SendRequest{
+    DedupKey: fmt.Sprintf("fraud:suspicious-login:%s", event.ID),
     Target: notification.NotificationTarget{
         UserRef: &corev1.LocalObjectReference{Name: user.Name},
     },
     Category:    notification.CategorySecurity,
+    Priority:    notification.PriorityHigh,
     TemplateRef: "suspicious-login-alert",
     Variables: map[string]string{
         "device":   event.DeviceDescription,
@@ -1136,31 +1290,25 @@ if err != nil {
 }
 ```
 
-The IAM service never references Resend, Loops, email addresses, or contact
+The fraud service never references Resend, email addresses, or contact
 resolution logic. The SDK call is the entire integration surface.
 
 A Node/TypeScript client (`@datum-cloud/notification-client`, generated from
 OpenAPI) is planned for v1+ to support portal and external service integrations.
 
-### Login Events and the Activity System
+### Suspicious Login Notifications
 
 v0 introduces suspicious login notification as the concrete first use case.
-A prerequisite for this use case is that login events flow into the Milo
-activity system so that:
-
-- Users have visibility into when and where logins occurred.
-- The IAM service has an event source to evaluate for anomaly signals.
-
-This work — instrumenting the auth path to emit login events (successful,
-failed, flagged) into the activity system, and building the anomaly detection
-heuristic that determines whether a login is suspicious — is tracked as a
-separate sub-issue. The notification hub enhancement does not define the
-detection logic; it defines what happens after a caller has determined a
-notification should be sent.
+Suspicious login detection is owned by the fraud service. Its provisional
+design (`fraud/docs/enhancements/fraudulent-login.md`) has fraud evaluate the
+login and create a high-priority `Email` directly. With the hub, fraud creates a
+`Notification` with `category: security` and `priority: high` through the SDK
+instead. The detection logic stays in the fraud service; this enhancement
+defines what happens after a caller has decided a notification should be sent.
 
 The hub architecture is intentionally agnostic to the source of the trigger.
-Any service with RBAC permission to create a cluster-scoped `Notification`
-resource can fire a notification.
+Any service with permission to create a `Notification` resource can fire a
+notification.
 
 ### Portal Integration
 
@@ -1171,52 +1319,89 @@ allows users to:
    resources to determine which channels (`email`, `sms`, `push`, `inApp`) are
    active on the platform. Only channels with at least one deployed
    `NotificationProviderClass` are shown. For each channel, the portal follows
-   `spec.parametersRef` to read provider-specific config it needs for UI
+   `spec.parametersRef` to read public provider settings it needs for UI
    rendering (e.g. a push provider config exposes app bundle IDs for device
    registration).
 2. **View and update their `NotificationContact`** — contact fields are rendered
    per available channel. An email field is shown only if an email
    `NotificationProviderClass` exists; a phone field only if an SMS class exists.
+   In v0 the email is the user's verified email.
 3. **Manage per-category channel preferences** — a matrix of category rows and
    channel columns with checkboxes, driven by the set of available channels
-   discovered from `NotificationProviderClass`. The `security` row is
-   non-editable.
+   discovered from `NotificationProviderClass`. The `security` row must keep at
+   least one channel. `product-updates` starts unchecked.
 4. **View recent notifications** — a list of `Notification` resources where
    `spec.target.userRef.name` matches the authenticated user, showing category,
    template name, status, and timestamp.
 
 Project-owner and organization-owner UX for managing project- and org-level
-contacts follows the same pattern in the respective project and organization
-settings sections.
+contacts ships with v1, following the same pattern in the project and
+organization settings sections.
 
-### RBAC Boundaries
+### IAM and Access Control
 
-| Service | Resource | Access |
+Access in Milo goes through IAM, not per-service Kubernetes RBAC. The service
+ships `ProtectedResource` and `Role` manifests in `config/components/iam`, as
+billing does. The portal is not a principal: it acts as the signed-in user.
+
+**Protected resources:**
+
+| Resource | Parent resources |
+| --- | --- |
+| `Notification` | `User` (v0) |
+| `NotificationContact` | `User` (v0); `Project`, `Organization` (v1) |
+| `NotificationDelivery` | none (platform only) |
+| `NotificationTemplate` | none (platform only) |
+| `NotificationProviderClass` | none (platform only) |
+
+**Roles:**
+
+| Role | Grants | Bound to |
 | --- | --- | --- |
-| Platform services (IAM, billing, compute, etc.) | `Notification` | Create |
-| Platform services | `NotificationTemplate` | Read |
-| Hub controller | `Notification` | Full (owns the CRD) |
-| Hub controller | `NotificationContact` | Read |
-| Hub controller | `NotificationTemplate` | Read |
-| Hub controller | `NotificationProviderClass` | Read |
-| Hub controller | `NotificationDelivery` | Full (owns the CRD) |
-| Provider controllers | `NotificationProviderClass` | Read |
-| Provider controllers | `NotificationDelivery` | Read, Watch |
-| Provider controllers | `NotificationDelivery` status | Patch |
-| Provider controllers | `NotificationTemplate` | Read |
-| Provider controllers | Provider-specific config CRDs | Full |
-| Portal | `NotificationProviderClass` | Read |
-| Portal | `NotificationContact` | Create, Read, Update, Delete |
-| Portal | `Notification` | Read |
-| Portal | `NotificationDelivery` | Read |
-| Portal | `NotificationTemplate` | Read |
+| Notification contact editor | get, list, create, update, delete `NotificationContact` | Users, for their own contact |
+| Notification viewer | get, list `Notification` | Users, for notifications sent to them |
+| Notification sender | create `Notification`; get `NotificationTemplate` | Platform services (fraud, billing, compute, etc.) |
+| Notification provider class viewer | get, list `NotificationProviderClass` | Users (portal channel discovery) |
+| Project and organization contact editors (v1) | manage `NotificationContact` for a project or organization | Project and organization owners |
 
-Platform services have no access to `NotificationContact` resources and cannot
-read contact addresses. Provider controllers have no access to `NotificationContact`
-or `Notification` — they see only `NotificationDelivery` resources filtered to
-their channel. Resolved contact addresses are present in `NotificationDelivery`
-but are not surfaced in `Notification` status, limiting their exposure to
-controllers that genuinely need them to deliver.
+Role names will follow milo's `notification-<resource>-<editor|reader>`
+convention.
+
+**Controller permissions:**
+
+| Controller | Resource | Access |
+| --- | --- | --- |
+| Hub controller | `Notification`, `NotificationDelivery` | Full (owns the CRDs) |
+| Hub controller | `NotificationContact` | Read; update status |
+| Hub controller | `NotificationTemplate`, `NotificationProviderClass` | Read |
+| Hub controller | `User`, `Project`, `Organization` | Read (contact resolution, fallback, hierarchy walk) |
+| Provider controllers | `NotificationProviderClass` | Read |
+| Provider controllers | `NotificationDelivery` | Read, Watch; patch status |
+| Provider controllers | Provider-specific config CRDs | Full |
+| Provider controllers | Credential `Secret` | Read |
+
+Platform services cannot read `NotificationContact` resources or contact
+addresses. Provider controllers cannot read `NotificationContact`,
+`Notification`, or `NotificationTemplate`; they see only the deliveries
+assigned to their classes. Resolved addresses are on `NotificationDelivery`,
+not in `Notification` status.
+
+### Retention and Audit
+
+There is no cluster object lifecycle policy to rely on, so the hub cleans up
+after itself:
+
+- **TTL cleanup.** The hub deletes `Notification` objects, and with them their
+  `NotificationDelivery` children, once they reach a terminal phase and are
+  older than a TTL set in the operator config. This bounds etcd growth.
+- **Audit in the activity system.** Sends, suppressions, and failures are
+  recorded through the activity service with `ActivityPolicy` resources, as
+  billing ships them in `config/components/activity-policies`. That record is
+  the durable audit history; the CRs are operational state.
+- **User data deletion.** `NotificationDelivery.spec.resolvedAddress` holds an
+  email address, and deliveries are not tied to the subject's lifecycle. The
+  TTL bounds how long an address outlives a deleted user, and activity records
+  do not include the address.
 
 ### Observability
 
@@ -1230,8 +1415,8 @@ Go metrics SDK. Metrics are exported via the OTel Prometheus exporter.
 | `notification_send_requests_total` | Counter | `Notification` resources created, by category |
 | `notification_resolution_failures_total` | Counter | `Notification` resources that failed contact resolution, by reason |
 | `notification_suppressions_total` | Counter | `Notification` resources suppressed by preference enforcement, by category |
-| `notification_delivery_attempts_total` | Counter | Channel CRD delivery attempts, by channel |
-| `notification_delivery_failures_total` | Counter | Channel CRD delivery failures, by channel and reason |
+| `notification_delivery_attempts_total` | Counter | `NotificationDelivery` delivery attempts, by channel |
+| `notification_delivery_failures_total` | Counter | `NotificationDelivery` delivery failures, by channel and reason |
 | `notification_delivery_latency_seconds` | Histogram | Time from `Notification` creation to first channel `Delivered`, by channel |
 
 **Core alert rules:**
@@ -1244,17 +1429,33 @@ Go metrics SDK. Metrics are exported via the OTel Prometheus exporter.
 
 ## Future Work
 
-- **SMS delivery.** `SMS` and `SMSTemplate` CRDs with a `twilio-provider`
-  controller following the same pattern as email providers. Requires E.164
-  phone numbers on `NotificationContact` (already reserved as `spec.phone`)
+- **Project and organization contacts (v1).** Admit `projectRef` and `orgRef`
+  targets with hierarchy resolution, behind address verification. Covers the
+  deferred stories: a project owner designating a billing contact, an
+  organization setting an incident escalation contact, and service teams
+  sending quota alerts to a project.
+- **Address verification.** A verification flow for addresses that are not the
+  user's own verified email, required before project and organization contacts
+  ship.
+- **Per-category contacts and multiple recipients.** Separate contacts per
+  category on a project (a billing contact distinct from a technical contact),
+  category-level fallback to the organization, more than one recipient per
+  notification, and billing accounts as a subject kind.
+- **SMS delivery.** An `sms` content block on `NotificationTemplate`, a
+  `twilio-provider` controller with an SMS `NotificationProviderClass`, E.164
+  phone numbers on `NotificationContact` (already reserved as `spec.phone`),
   and Twilio credential management.
-- **iOS push notifications.** `Push` and `PushTemplate` CRDs, a `PushDevice`
-  CRD for registering APNS device tokens, and an `apns-provider` controller.
+- **iOS push notifications.** A `push` content block on `NotificationTemplate`,
+  a `PushDevice` CRD for registering APNS device tokens, and an `apns-provider`
+  controller. A delivery carries one `resolvedAddress`, so a user with several
+  devices gets one `NotificationDelivery` per device.
 - **Android push notifications.** Same as iOS via an `fcm-provider` controller
   targeting Firebase Cloud Messaging.
 - **In-app notification inbox.** `InAppNotification` CRD as a persistent,
-  per-user inbox item. The portal reads and renders the inbox. No real-time
-  delivery in the first iteration.
+  per-user inbox item with read state. The portal reads and renders the inbox
+  and marks items read. No real-time delivery in the first iteration.
+- **Unsubscribe links.** One-click unsubscribe links in emails that update the
+  contact's category preferences.
 - **WebSocket / SSE for real-time in-app delivery.** Once the inbox model is
   established, a real-time push layer can be added on top without changing the
   `InAppNotification` CRD schema.
@@ -1263,13 +1464,6 @@ Go metrics SDK. Metrics are exported via the OTel Prometheus exporter.
   push channels once those channels exist.
 - **TypeScript SDK.** `@datum-cloud/notification-client` generated from OpenAPI,
   for portal and external service integrations that cannot use the Go SDK.
-- **Multiple contacts per subject.** Allow a project to designate a separate
-  contact per category (e.g. a security contact distinct from a billing contact)
-  rather than a single `primary` contact that handles all categories.
-- **Verified contact addresses.** Optionally require that an email address on a
-  `NotificationContact` match a verified identity in the IAM system. Useful for
-  organizations that want to prevent notification re-routing to unverified external
-  addresses.
 - **Delivery receipt and analytics.** Per-notification delivery confirmation
   beyond status conditions — provider-reported open rates, bounce tracking, and
   opt-out processing from provider webhooks.
@@ -1277,11 +1471,15 @@ Go metrics SDK. Metrics are exported via the OTel Prometheus exporter.
 ## Implementation History
 
 - 2026-06-03: Initial enhancement proposal (synthesized from datum-cloud/enhancements#729).
+- 2026-12-10: Revised from review: v0 limited to user targets at their verified
+  email; idempotent sends; hub renders templates; providers select deliveries
+  by `providerClassRef` only; tenancy, IAM, and retention sections added; open
+  questions on the existing notification API listed.
 
 ## Drawbacks
 
 The hub introduces a new CRD-based indirection between a service's intent ("notify
-user X") and delivery. Services that previously called Resend directly would need
+user X") and delivery. Services that create `Email` directly today would need
 to migrate to creating `Notification` resources and managing `NotificationTemplate`
 resources. For teams already integrated with email providers, this is a net
 increase in surface area before they see the benefit of preference enforcement
@@ -1319,14 +1517,16 @@ Restrict `Notification.spec.target` to `userRef` only. All notifications must
 identify a specific user as the recipient; services are responsible for resolving
 who the right user is before firing the notification.
 
-**Rejected because:** Notifications for billing thresholds, quota limits, and
+**Rejected as the long-term model because:** Notifications for billing thresholds, quota limits, and
 incident reports are not naturally tied to a specific user — they belong to the
 project or organization that owns the resource. Requiring services to pre-resolve
 contacts replicates the hierarchy logic in every service and couples those
 services to IAM's user directory. It also makes it impossible for a project to
 designate a shared mailbox as its billing contact without creating a synthetic
 user identity. The GCP Essential Contacts model, which this enhancement follows,
-specifically addresses this limitation in the user-only model.
+specifically addresses this limitation in the user-only model. v0 still starts
+with user targets, because project and organization contacts need address
+verification first.
 
 ### Flat Contact Model Without Hierarchy
 
@@ -1347,11 +1547,11 @@ solves this once, at the right layer.
 ## References
 
 - [GCP Essential Contacts — resource-level notification contacts][gcp-essential-contacts]
-- [datum-cloud/enhancements#729 — Extend notification system with SMS, push, and in-app inbox][issue-729]
+- [milo-os/milo#688 — Extend notification system][issue-688]
 - [OpenTelemetry metrics specification][otel-metrics]
 
 <!-- Internal references -->
-[issue-729]: https://github.com/datum-cloud/enhancements/issues/729
+[issue-688]: https://github.com/milo-os/milo/issues/688
 
 <!-- External references -->
 [gcp-essential-contacts]: https://cloud.google.com/resource-manager/docs/managing-notification-contacts
