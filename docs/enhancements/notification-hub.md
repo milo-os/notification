@@ -183,8 +183,9 @@ API group:
 **`NotificationContact`** is cluster-scoped and represents a contact point at a
 specific level of the resource hierarchy — user, project, or organization (v0:
 user only). It
-carries channel addresses (email, phone, push device tokens) and per-category
-channel preferences. A mandatory `spec.subjectRef` field associates the contact
+carries per-category channel preferences and, from v1, channel addresses. A v0
+user contact has no address: the hub reads the user's verified email from the
+`User` at send time. A mandatory `spec.subjectRef` field associates the contact
 with the resource it belongs to: a `User`, a `Project`, or an `Organization`.
 All three subject types are cluster-scoped resources, so `NotificationContact`
 is cluster-scoped to match.
@@ -263,8 +264,10 @@ never references a provider, a channel, or a contact address.
 The hub controller watches all cluster-scoped `Notification` resources. On
 observing the new resource, it lists cluster-scoped `NotificationContact`
 resources filtered by `spec.subjectRef.kind=User` and
-`spec.subjectRef.name=jsmith`. If none exists, the hub falls back to the user's
-`User.spec.email` with default preferences (see
+`spec.subjectRef.name=jsmith` to get the user's preferences, or uses default
+preferences if none exists. The address always comes from the `User`: the hub
+reads `User.spec.email` at send time and requires
+`User.status.emailVerification: Verified` (see
 [Contact Resolution and Hierarchy](#contact-resolution-and-hierarchy)).
 
 ```yaml
@@ -276,7 +279,6 @@ spec:
   subjectRef:
     kind: User
     name: jsmith
-  email: "jane.smith@example.com"
   preferences:
     - category: security
       channels: [email]
@@ -414,9 +416,9 @@ from an unrecognized device so that I can take action to secure my account.
 *Experience:* The fraud service flags a login anomaly and fires a `Notification`
 with `category: security`, `priority: high`, and
 `templateRef: suspicious-login-alert`. Within seconds the user receives an
-email at their verified address, on the channels they chose for `security`. A
-user who never configured a `NotificationContact` still receives it at
-`User.spec.email`.
+email at their verified `User.spec.email`, on the channels they chose for
+`security`. A user who never configured a `NotificationContact` still receives
+it, with default preferences.
 
 Stories for project and organization contacts (a project billing contact, an
 organization incident escalation contact, and service teams sending quota
@@ -498,11 +500,13 @@ supported — this is not an error.
 
 Until an address is verified, the platform must not send to it; otherwise it
 could be used to send mail to arbitrary addresses. v0 is therefore limited to
-user targets, and a user contact's `email` must equal the user's
-`User.spec.email` with `User.status.emailVerification: Verified`. The webhook
-rejects any other address. Free-text addresses, such as a vendor's NOC pager
+user targets, and the hub reads the address from the `User` at send time:
+`User.spec.email`, sent only when `User.status.emailVerification` is
+`Verified`. A v0 `NotificationContact` carries preferences only, with no
+`email` field, so a stored address cannot go stale when the user changes their
+email. Free-text addresses, such as a vendor's NOC pager
 or a shared billing mailbox, need an address verification flow and arrive with
-project and organization contacts in v1.
+project and organization contacts in v1, which adds the `email` field back.
 
 #### One NotificationContact Per Subject in v0
 
@@ -525,7 +529,7 @@ Per-category contacts, multiple recipients, and billing account subjects are
 
 | Risk | Mitigation |
 | ------ | ------------ |
-| No contact and no verified email for a user target | The hub falls back to `User.spec.email` when no `NotificationContact` exists. If that email is not verified, the hub sets `status.phase: Failed` with reason `ContactNotResolved` and re-reconciles when the `User` changes. Alert fires on `notification_resolution_failures_total > 0`. |
+| User target has no verified email | `security` notifications go to the terminal phase `Expired` with reason `ContactNotResolved` and are never sent later, because a late alert reads like a new login. Other categories wait in the non-terminal phase `Unresolved` and are sent if the email is verified before an expiry set in the operator config; after that they become `Expired`. Alert fires on `notification_resolution_failures_total > 0`. |
 | Duplicate notifications from caller retries | `spec.dedupKey` is required. The SDK derives `metadata.name` from it, so a retried send applies the same object. |
 | Preference enforcement races with contact updates | Preferences are evaluated only by the hub controller. A contact updated mid-flight applies on the next reconcile. |
 | Provider controller outage silently halts delivery | `NotificationDelivery` exposes `status.phase` and conditions. The hub aggregates these into `Notification.status.channels[*].phase`. Alert fires on `notification_delivery_failures_total` by channel. |
@@ -617,7 +621,7 @@ controller indexes contacts by subject for efficient lookup.
 | --- | --- | --- | --- |
 | `subjectRef.kind` | enum | Yes | The kind of the resource this contact belongs to. One of `User`, `Project`, `Organization`. v0: `User` only. |
 | `subjectRef.name` | string | Yes | The name of the subject resource. Must reference an existing resource of the given kind. |
-| `email` | string | No | Email address for email channel delivery. v0: must equal the user's verified `User.spec.email`. |
+| `email` | string | No | Email address for project and organization contacts (v1). Not present on v0 user contacts: the hub reads the user's address from `User.spec.email` at send time. |
 | `phone` | string | No | E.164-formatted phone number. Reserved for SMS in v1+. |
 | `preferences` | list | No | Per-category channel preference rules. A category with no entry has all channels enabled, except `product-updates`, which is off. |
 | `preferences[].category` | enum | Yes | One of `security`, `billing`, `incidents`, `account`, `product-updates`. |
@@ -634,8 +638,6 @@ spec:
   subjectRef:
     kind: User
     name: jsmith
-  email: "jane.smith@example.com"
-  phone: "+15105550123"
   preferences:
     - category: security
       channels: [email]
@@ -725,8 +727,7 @@ The validating webhook rejects a `NotificationContact` when:
    through IAM.
 3. Another `NotificationContact` already exists for the same subject. There is
    one contact per subject.
-4. The address is not allowed (v0: `email` differs from the user's verified
-   `User.spec.email`).
+4. A v0 user contact sets `email`. The address comes from the `User`.
 5. A `security` preference lists zero channels.
 
 **Status conditions:**
@@ -734,7 +735,7 @@ The validating webhook rejects a `NotificationContact` when:
 | Condition | Status | Reason | Meaning |
 | --- | --- | --- | --- |
 | `Ready` | `True` | `ContactReady` | Contact is valid and resolvable |
-| `Ready` | `False` | `InvalidEmail` | Email field does not parse as a valid address |
+| `Ready` | `False` | `InvalidEmail` | Email field does not parse as a valid address (v1 contacts) |
 | `Ready` | `False` | `InvalidPhone` | Phone field does not parse as E.164 |
 | `Ready` | `False` | `SubjectNotFound` | The resource named in `spec.subjectRef` does not exist |
 
@@ -767,7 +768,7 @@ hub reports progress through `status` only.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `phase` | enum | `Pending`, `Delivering`, `Delivered`, `PartiallyDelivered`, `Suppressed`, `Failed` |
+| `phase` | enum | `Pending`, `Unresolved`, `Delivering`, `Delivered`, `PartiallyDelivered`, `Suppressed`, `Failed`, `Expired` |
 | `resolvedContact.name` | string | Name of the cluster-scoped `NotificationContact` used for this delivery |
 | `channels` | list | Per-channel delivery status |
 | `channels[].channel` | enum | Channel type (`email`, `sms`, `push`, `inApp`) |
@@ -847,8 +848,18 @@ status:
 - A `Notification` is `Failed` when none of its deliveries succeeded and at
   least one is terminally failed, and `PartiallyDelivered` when some succeeded
   and some failed.
-- `ContactNotResolved` is not terminal: the hub re-reconciles the
-  notification when the target `User` changes.
+- When the hub cannot resolve a verified address (reason
+  `ContactNotResolved`):
+  - A `security` notification goes straight to `Expired`, a terminal phase,
+    and is never sent later. An alert about a login days ago would read like
+    a new login.
+  - Any other notification goes to `Unresolved`, which is not terminal. The
+    hub re-reconciles it when the target `User` changes and sends it if the
+    email becomes verified. If that has not happened by an expiry set in the
+    operator config, it becomes `Expired`.
+- Terminal phases are `Delivered`, `PartiallyDelivered`, `Suppressed`,
+  `Failed`, and `Expired`. Only terminal notifications are removed by TTL
+  cleanup (see [Retention and Audit](#retention-and-audit)).
 - Because the spec is immutable, re-sending after a terminal failure means
   creating a new `Notification` with a new `dedupKey`.
 
@@ -934,21 +945,23 @@ controller follows object references, not naming conventions.
 1. Read `spec.target`. Determine the target type: `UserRef`, `ProjectRef`, or
    `OrgRef`.
 2. For a **`UserRef`**: list `NotificationContact` resources where
-   `spec.subjectRef.kind=User` and `spec.subjectRef.name=<user>`. If none
-   exists, fall back to `User.spec.email` with default preferences, so a user
-   who never opened the notification settings still receives security alerts.
-   If the email is not verified (`User.status.emailVerification` is not
-   `Verified`), set `status.phase: Failed` with reason `ContactNotResolved`.
+   `spec.subjectRef.kind=User` and `spec.subjectRef.name=<user>` for
+   preferences, using default preferences if none exists, so a user who never
+   opened the notification settings still receives security alerts. Read the
+   address from `User.spec.email` at send time. If the email is not verified
+   (`User.status.emailVerification` is not `Verified`), handle the notification
+   as `ContactNotResolved` (see
+   [Delivery failures and terminal states](#notification-resource)).
 3. For a **`ProjectRef`** (v1): list `NotificationContact` resources where
    `spec.subjectRef.kind=Project` and `spec.subjectRef.name=<project>`. If found,
    use it. If not found, read the project's `spec.ownerRef` (kind
    `Organization`), then list
    contacts where `spec.subjectRef.kind=Organization` and
-   `spec.subjectRef.name=<org>`. If neither exists, set `status.phase: Failed`
-   with reason `ContactNotResolved`.
+   `spec.subjectRef.name=<org>`. If neither exists, handle the notification as
+   `ContactNotResolved`.
 4. For an **`OrgRef`** (v1): list contacts where `spec.subjectRef.kind=Organization`
-   and `spec.subjectRef.name=<org>` directly. If not found, `status.phase: Failed`
-   with reason `ContactNotResolved`.
+   and `spec.subjectRef.name=<org>` directly. If not found, handle the
+   notification as `ContactNotResolved`.
 
 The hub controller maintains an informer-backed index on `spec.subjectRef` for
 efficient lookup without full-list scans. The resolved contact's name is recorded
@@ -1325,7 +1338,8 @@ allows users to:
 2. **View and update their `NotificationContact`** — contact fields are rendered
    per available channel. An email field is shown only if an email
    `NotificationProviderClass` exists; a phone field only if an SMS class exists.
-   In v0 the email is the user's verified email.
+   In v0 the email shown is the user's verified `User.spec.email`, read-only;
+   the contact itself stores no address.
 3. **Manage per-category channel preferences** — a matrix of category rows and
    channel columns with checkboxes, driven by the set of available channels
    discovered from `NotificationProviderClass`. The `security` row must keep at
@@ -1393,8 +1407,10 @@ after itself:
 
 - **TTL cleanup.** The hub deletes `Notification` objects, and with them their
   `NotificationDelivery` children, once they reach a terminal phase and are
-  older than a TTL set in the operator config. This bounds etcd growth.
-- **Audit in the activity system.** Sends, suppressions, and failures are
+  older than a TTL set in the operator config. `Unresolved` notifications are
+  not removed until they expire. This bounds etcd growth.
+- **Audit in the activity system.** Sends, suppressions, failures, and
+  expiries are
   recorded through the activity service with `ActivityPolicy` resources, as
   billing ships them in `config/components/activity-policies`. That record is
   the durable audit history; the CRs are operational state.

@@ -17,7 +17,7 @@ System_Boundary(platform, "Milo Control Plane") {
 
     ContainerDb(provider_classes, "NotificationProviderClass CRs", "Kubernetes CRDs (cluster-scoped)", "Operator-configured; one per provider deployment; carries parametersRef to provider-specific config; read by portal to discover available channels")
 
-    ContainerDb(contacts, "NotificationContact CRs", "Kubernetes CRDs (cluster-scoped)", "Contact addresses and per-category channel preferences; owned by User, Project, or Organization via ownerReference")
+    ContainerDb(contacts, "NotificationContact CRs", "Kubernetes CRDs (cluster-scoped)", "Per-category channel preferences (v1: addresses); owned by User, Project, or Organization via ownerReference")
 
     ContainerDb(templates, "NotificationTemplate CRs", "Kubernetes CRDs (cluster-scoped)", "Per-channel content templates (email, sms, push) with typed variables; rendered by the hub")
 
