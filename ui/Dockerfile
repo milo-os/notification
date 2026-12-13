@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM node:26.14.0-alpine3.24 AS builder
+FROM --platform=$BUILDPLATFORM node:26.15.0-alpine3.24 AS builder
 
 RUN apk add --no-cache --upgrade 'ca-certificates>=20261020-r0'
 RUN ! grep -q MIICTjCCAdOgAwIBAgIKPPYHqWhwDtqLhDAKBggqhkjOPQQDAzBrMQswCQYDVQQG /etc/ssl/certs/ca-certificates.crt
@@ -14,7 +14,7 @@ COPY app/ ./app/
 RUN pnpm install --frozen-lockfile
 RUN pnpm run build
 
-FROM node:26.14.0-alpine3.24 AS runtime
+FROM node:26.15.0-alpine3.24 AS runtime
 
 RUN apk add --no-cache --upgrade 'ca-certificates>=20261020-r0'
 RUN ! grep -q MIICTjCCAdOgAwIBAgIKPPYHqWhwDtqLhDAKBggqhkjOPQQDAzBrMQswCQYDVQQG /etc/ssl/certs/ca-certificates.crt
