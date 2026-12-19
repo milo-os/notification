@@ -34,11 +34,11 @@ controller-template/
 │   ├── base/                         # Core resources
 │   ├── components/                   # Optional components
 │   └── overlays/                     # Environment-specific
-├── ui/                               # Remix UI (React + datum-ui)
+├── ui/                               # React Router UI (React + datum-ui)
 │   ├── app/
 │   │   ├── components/AppLayout.tsx  # Sidebar + breadcrumb layout
 │   │   ├── lib/                      # k8s.server, kubeconfig.server, types, format
-│   │   ├── routes/                   # File-based Remix routes
+│   │   ├── routes/                   # React Router routes, listed in app/routes.ts
 │   │   └── styles/index.css          # Tailwind + datum-ui theme
 │   ├── Dockerfile
 │   └── package.json

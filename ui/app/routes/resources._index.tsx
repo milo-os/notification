@@ -1,6 +1,5 @@
-import { json } from "@remix-run/node";
-import type { LoaderFunctionArgs } from "@remix-run/node";
-import { Link, useLoaderData } from "@remix-run/react";
+import type { LoaderFunctionArgs } from "react-router";
+import { Link, useLoaderData } from "react-router";
 import { useMemo, useState } from "react";
 import { Badge } from "@datum-cloud/datum-ui/badge";
 import { Card, CardContent } from "@datum-cloud/datum-ui/card";
@@ -32,12 +31,12 @@ export async function loader({ request }: LoaderFunctionArgs) {
       request,
       resourcesPath()
     );
-    return json({ resources: result.items ?? [] } satisfies LoaderData);
+    return { resources: result.items ?? [] } satisfies LoaderData;
   } catch (e) {
-    return json({
+    return {
       resources: [],
       error: e instanceof Error ? e.message : String(e),
-    } satisfies LoaderData);
+    } satisfies LoaderData;
   }
 }
 

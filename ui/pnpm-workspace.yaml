@@ -1,8 +1,4 @@
 packages:
   - '.'
 overrides:
-  '@vanilla-extract/integration>vite': ^6.4.6
-  'vite-node@1>vite': ^6.4.6
   'isomorphic-dompurify>dompurify': 3.5.1
-  'cacache>tar': 8.0.5
-  'remark-mdx-frontmatter>toml': 5.0.1
