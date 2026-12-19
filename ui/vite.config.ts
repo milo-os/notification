@@ -1,4 +1,4 @@
-import { vitePlugin as remix } from "@remix-run/dev";
+import { reactRouter } from "@react-router/dev/vite";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vite";
 import { resolve } from "path";
@@ -6,9 +6,7 @@ import { resolve } from "path";
 export default defineConfig({
   plugins: [
     tailwindcss(),
-    remix({
-      ssr: true,
-    }),
+    reactRouter(),
   ],
   resolve: {
     alias: {
@@ -16,7 +14,6 @@ export default defineConfig({
     },
   },
   optimizeDeps: {
-    exclude: ["@remix-run/react"],
     include: [
       "@datum-cloud/datum-ui/badge",
       "@datum-cloud/datum-ui/breadcrumb",

@@ -1,6 +1,6 @@
 # controller-template
 
-A production-ready starting point for building Kubernetes controller services on the Milo platform. Fork this once and you get a working kubebuilder v4 controller, example CRD with reconciler/finalizer/conditions, defaulting and validating webhooks, a full Kustomize deployment tree, a Remix UI, Taskfile-based dev workflow, GitHub Actions CI, and a Claude Code integration that guides you through naming and initialization before you write a single line of code.
+A production-ready starting point for building Kubernetes controller services on the Milo platform. Fork this once and you get a working kubebuilder v4 controller, example CRD with reconciler/finalizer/conditions, defaulting and validating webhooks, a full Kustomize deployment tree, a React Router UI, Taskfile-based dev workflow, GitHub Actions CI, and a Claude Code integration that guides you through naming and initialization before you write a single line of code.
 
 This template exists because building all of that from scratch — correctly — takes days. Forking this takes minutes.
 
@@ -28,7 +28,7 @@ Once initialized, Claude Code has full context via `CLAUDE.md` to help you devel
 - Adding new resource types (`kubebuilder create api`)
 - Writing reconciler logic
 - Adding validation rules to webhooks
-- Extending the Remix UI with new routes and components
+- Extending the React Router UI with new routes and components
 - Generating and applying manifests
 
 This is not a one-time scaffold. It's a development partner for the full lifecycle of the service.
@@ -123,7 +123,7 @@ task dev:redeploy
 
 This rebuilds the image, loads it into the kind cluster, and cycles the controller pod. Faster than a full `dev:setup`.
 
-Start the Remix UI dev server:
+Start the React Router UI dev server:
 
 ```bash
 task ui:dev   # http://localhost:3000
@@ -163,8 +163,8 @@ controller-template/
 │   ├── base/                   # Core manifests (CRD, RBAC, webhook, manager)
 │   ├── components/             # Optional overlayable components
 │   └── overlays/               # dev and prod environment overlays
-├── ui/                         # Remix UI (React + datum-ui, Tailwind)
-│   ├── app/routes/             # File-based Remix routes
+├── ui/                         # React Router UI (React + datum-ui, Tailwind)
+│   ├── app/routes/             # React Router routes, listed in app/routes.ts
 │   └── app/lib/                # k8s server client, kubeconfig, types
 ├── test/e2e/                   # Chainsaw test cases
 └── hack/
@@ -184,7 +184,7 @@ controller-template/
 | `task manifests` | Generate CRD, RBAC, and webhook manifests |
 | `task dev:setup` | Create kind cluster and deploy controller |
 | `task dev:redeploy` | Rebuild image and cycle the controller pod |
-| `task ui:dev` | Start Remix UI at http://localhost:3000 |
+| `task ui:dev` | Start React Router UI at http://localhost:3000 |
 | `task ui:build` | Production build of the UI |
 | `task ui:type-check` | TypeScript type check |
 | `task e2e` | Run Chainsaw e2e tests |
