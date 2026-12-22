@@ -1,4 +1,4 @@
 packages:
   - '.'
 overrides:
-  'isomorphic-dompurify>dompurify': 3.5.1
+  'isomorphic-dompurify>dompurify': 3.5.2
