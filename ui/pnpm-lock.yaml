@@ -31,7 +31,7 @@ importers:
         version: 2.1.1
       isbot:
         specifier: ^5.1.17
-        version: 5.2.6
+        version: 5.2.7
       js-yaml:
         specifier: ^5.5.0
         version: 5.5.1
@@ -1874,8 +1874,8 @@ packages:
     resolution: {integrity: sha512-aIL5Fx7mawVa300al2BnEE4iNvo1qETxLrPI/o05L7z6go7fCw1J6EQmbK4FmJ2AS7kgVF/KEZWufBfdClMcPg==}
     engines: {node: '>= 0.6'}
 
-  eventsource-parser@3.1.1:
-    resolution: {integrity: sha512-EKN1vKAMcZ8MlYMpaNuxN6R9yakzH6uajHcHVTqWJzvu5pWw9DyhbP35HH8MVBQ+dZjAfDxk+A8NiR9KWaXiyQ==}
+  eventsource-parser@3.1.2:
+    resolution: {integrity: sha512-/5t4SYyW9BKNYLq0xUpyZlEILwcKHo60oz4fQWIUuLiWuP1rCOfEj+yKX2Yby2dgwFW+Uz3mGPN+VUKIXq+FYA==}
     engines: {node: '>=18.0.0'}
 
   exit-hook@2.2.1:
@@ -1989,8 +1989,8 @@ packages:
   is-potential-custom-element-name@1.0.1:
     resolution: {integrity: sha512-bCYeRA2rVibKZd+s2625gGnGF/t7DSqDs4dP7CrLA1m7jKWz6pps0LpYLJN8Q64HtmPKJ1hrN3nzPNKFEKOUiQ==}
 
-  isbot@5.2.6:
-    resolution: {integrity: sha512-o2QvNgpEkbUBUiFaQ0rJyFV4ZArNNFalAFqbK0fKMLAs4icBnDYZQGpwF1jg4IkwlTE6DVcFSJBg9SnXS4fNWw==}
+  isbot@5.2.7:
+    resolution: {integrity: sha512-NrqLx09TSh8AjMhSH145yKBmOGHYLmy6KHkS4nQxQvT59CTYyiLYvCGksidlBgnUYZBdCY2bbwKJD6eZ0J/XVw==}
     engines: {node: '>=18'}
 
   isomorphic-dompurify@3.23.0:
@@ -2682,7 +2682,7 @@ snapshots:
       '@ai-sdk/provider': 4.0.37
       '@standard-schema/spec': 1.1.0
       '@workflow/serde': 4.1.0
-      eventsource-parser: 3.1.1
+      eventsource-parser: 3.1.2
       undici: 7.30.5
       zod: 4.6.7
 
@@ -3603,7 +3603,7 @@ snapshots:
       dedent: 1.7.2
       es-module-lexer: 1.7.0
       exit-hook: 2.2.1
-      isbot: 5.2.6
+      isbot: 5.2.7
       jsesc: 3.0.2
       lodash: 4.18.1
       p-map: 7.1.2
@@ -4219,7 +4219,7 @@ snapshots:
 
   etag@1.8.1: {}
 
-  eventsource-parser@3.1.1: {}
+  eventsource-parser@3.1.2: {}
 
   exit-hook@2.2.1: {}
 
@@ -4355,7 +4355,7 @@ snapshots:
 
   is-potential-custom-element-name@1.0.1: {}
 
-  isbot@5.2.6: {}
+  isbot@5.2.7: {}
 
   isomorphic-dompurify@3.23.0:
     dependencies:
